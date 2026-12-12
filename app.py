@@ -923,6 +923,28 @@ def get_stats():
         })
     return jsonify(s)
 
+
+@app.route('/api/agencies', methods=['GET','POST'])
+@login_required
+@role_required('pharmacist_admin')
+def agencies():
+    db = get_db()
+    db.execute("""CREATE TABLE IF NOT EXISTS agencies (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        contact TEXT NOT NULL DEFAULT '', created_by INTEGER NOT NULL REFERENCES users(id),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+    if request.method == 'POST':
+        d = request.get_json()
+        name = str(d.get('name','')).strip()
+        contact = str(d.get('contact','')).strip()
+        if not name or len(name)>150 or len(contact)>200:
+            return jsonify({'error':'Invalid agency name or contact'}),400
+        db.execute("INSERT INTO agencies(name,contact,created_by) VALUES(?,?,?)",
+                   (name,contact,session['user_id']))
+        db.commit()
+    return jsonify(rows(db.execute("SELECT id,name,contact,created_at FROM agencies ORDER BY name")))
+
+
 init_db()
 
 if __name__ == '__main__':
