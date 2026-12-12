@@ -1392,6 +1392,11 @@ html body{background:radial-gradient(ellipse at 20% 10%,#80b8ff 0%,transparent 4
 .app .bn.active{background:#ffffff26!important;border:1px solid #ffffff40}
 #sec-dashboard #pharma-admin-stats>.g3{max-width:none!important;width:100%}
 @media(min-width:1000px){.app{padding:16px;gap:16px;grid-template-columns:220px minmax(0,1fr);grid-template-rows:64px minmax(0,1fr)}.app .topbar{border-radius:20px;grid-column:2;grid-row:1}.app .bottom-nav{grid-row:1/3;grid-column:1;border-radius:24px;padding-top:28px}.app .pages{grid-row:2;grid-column:2}.app .page{padding:12px 12px 24px}.app #pharma-admin-stats:not([style*="display:none"]):not([style*="display: none"]){display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.app #pharma-admin-stats>.g3{grid-column:1/-1;margin:0!important}.app #pharma-admin-stats>.card{margin:0!important}.app .met{min-height:116px;padding:18px}.app .met-v{font-size:30px}.app .met-l{font-size:11px}.app .card-hd{font-size:13px;text-transform:none}.app .profit-row{padding:10px 0}}
+</style><style id="liquid-glass-v4">
+body .app .card,body .app .met{background:linear-gradient(145deg,#ffffffb8,#e1f0ff55 45%,#ffffff70)!important;border:1px solid #ffffffed!important;box-shadow:inset 0 2px 2px #fff,inset 0 -2px 5px #93baff55,0 12px 32px #173b7d24!important;backdrop-filter:blur(28px) saturate(160%);border-radius:26px}
+body .app .bottom-nav,body .app .topbar{background:linear-gradient(145deg,#0b1739e8,#1d4ed8b8)!important;box-shadow:inset 0 1px 2px #ffffff88,0 12px 32px #0b173940;backdrop-filter:blur(30px) saturate(160%)}
+#agency-form{display:grid;gap:14px;max-width:600px}#agency-form label{display:grid;gap:6px}#agency-form input{padding:12px;border-radius:14px;border:1px solid #a6c5e9;background:#ffffffa8;color:#0b1739}
+@media(min-width:1000px){body .app .bottom-nav{overflow-y:auto;border-radius:26px;margin:10px}body .app .topbar{border-radius:24px;margin:10px}body .app #pharma-admin-stats>.g3{max-width:100%!important}}
 </style></head>
 
 <body>
@@ -1486,6 +1491,7 @@ html body{background:radial-gradient(ellipse at 20% 10%,#80b8ff 0%,transparent 4
 
     <!-- PAGES -->
     <div class="pages" id="pages-wrap">
+<section class="page" id="sec-agencies"><h1 class="ph1">Medical Agencies</h1><div class="card"><h2>Register agency</h2><form id="agency-form" onsubmit="saveAgency(event)"><label>Agency name <input id="agency-name" required maxlength="150"></label><label>Contact <input id="agency-contact" maxlength="200"></label><button class="bp" type="submit">Add agency</button></form><p id="agency-status" role="status"></p></div><div class="card"><h2>Agency directory</h2><div id="agency-list"></div></div></section>
 
       <!-- ═══ DASHBOARD ═══ -->
       <div class="page active" id="sec-dashboard">
@@ -2362,8 +2368,14 @@ html body{background:radial-gradient(ellipse at 20% 10%,#80b8ff 0%,transparent 4
         ],
       };
 
-      function buildNav() {
-        var items = NAV_CONFIGS[STATE.role] || NAV_CONFIGS.pharmacist_staff;
+      async function renderAgencies(){
+ const out=document.getElementById('agency-list');out.textContent='Loading…';
+ try {const res=await fetch('/api/agencies');if(!res.ok)throw Error('Unable to load agencies');const data=await res.json();out.replaceChildren();for(const a of data){const p=document.createElement('p');p.textContent=a.name+' — '+(a.contact||'No contact');out.append(p)}if(!data.length)out.textContent='No agencies registered.';}catch(e){out.textContent=e.message}
+}
+async function saveAgency(e){e.preventDefault();const status=document.getElementById('agency-status');try{const res=await fetch('/api/agencies',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:document.getElementById('agency-name').value,contact:document.getElementById('agency-contact').value})});if(!res.ok)throw Error('Could not save agency; check for duplicate names.');e.target.reset();status.textContent='Agency saved';await renderAgencies()}catch(e){status.textContent=e.message}}
+function buildNav() {
+        var items = (NAV_CONFIGS[STATE.role] || NAV_CONFIGS.pharmacist_staff).slice();
+        if(STATE.role === 'pharmacist_admin') items.push({id:'agencies',ico:'▤',lbl:'Medical Agencies'});
         var nav = document.getElementById('bottom-nav');
         nav.innerHTML = items.map(n => {
           var badge = n.badge ? `<span class="bn-cnt" id="bn-${n.badge}" style="display:none">0</span>` : '';
@@ -2391,7 +2403,7 @@ html body{background:radial-gradient(ellipse at 20% 10%,#80b8ff 0%,transparent 4
           queue: renderQueue, served: renderServed,
           alerts: renderAlerts, profit: renderProfit,
           'consult-history': renderConsultHistory,
-          lab: renderLabTests, settings: renderSettings
+          lab: renderLabTests, settings: renderSettings, agencies: renderAgencies
         };
         if (actions[id]) actions[id]();
       }
