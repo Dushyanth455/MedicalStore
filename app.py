@@ -1,4 +1,5 @@
-import sqlite3, json, os, hashlib, secrets
+import sqlite3, json, os, hashlib, secrets, math
+from urllib.parse import urlsplit
 from datetime import datetime, date
 from functools import wraps
 from flask import Flask, request, jsonify, render_template, session, redirect, g, send_from_directory
@@ -10,6 +11,40 @@ app = Flask(__name__, template_folder='.')
 app.secret_key = os.environ.get('MEDISTORE_SECRET_KEY') or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.environ.get('MEDISTORE_SECURE_COOKIE') == '1')
 DB = os.environ.get('MEDISTORE_DB', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'medistore.db'))
+
+app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024
+
+@app.before_request
+def validate_request():
+    if request.path.startswith('/api/') and request.method in ('POST','PUT','PATCH','DELETE'):
+        origin = request.headers.get('Origin')
+        if origin and origin.rstrip('/') != request.host_url.rstrip('/'):
+            return jsonify({'error':'Cross-origin request rejected'}), 403
+        if request.headers.get('Sec-Fetch-Site') == 'cross-site':
+            return jsonify({'error':'Cross-site request rejected'}), 403
+        if request.method != 'DELETE' and request.path != '/api/logout':
+            if not request.is_json or not isinstance(request.get_json(silent=True), dict):
+                return jsonify({'error':'JSON object required'}), 400
+
+@app.after_request
+def security_headers(response):
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    response.headers['Content-Security-Policy'] = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+    if request.path.startswith('/api/') or request.path in ('/', '/login'):
+        response.headers['Cache-Control'] = 'no-store'
+    return response
+
+@app.errorhandler(ValueError)
+@app.errorhandler(TypeError)
+@app.errorhandler(KeyError)
+def invalid_input(error):
+    return jsonify({'error':'Invalid input'}), 400
+
+@app.errorhandler(sqlite3.IntegrityError)
+def integrity_error(error):
+    return jsonify({'error':'Database constraint violation'}), 409
 
 ROLES = ['pharmacist_admin', 'doctor', 'pharmacist_staff', 'lab_tech']
 
@@ -450,6 +485,8 @@ def get_medicines():
 def add_medicine():
     d = request.json or {}
     db = get_db()
+    if any(not math.isfinite(float(d.get(k,0))) or float(d.get(k,0)) < 0 for k in ('buy_price','sell_price','qty_bought','free_samples','threshold')):
+        return jsonify({'error':'Invalid inventory values'}), 400
     stock = int(d.get('qty_bought',0)) + int(d.get('free_samples',0))
     cur = db.execute("""INSERT INTO medicines (name,manufacturer,category,buy_price,sell_price,
         qty_bought,free_samples,stock,buy_date,expiry_date,batch_no,threshold) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -646,10 +683,27 @@ def get_bills():
 def create_bill():
     d = request.json or {}
     db = get_db()
+    db.execute('BEGIN IMMEDIATE')
+    items = d.get('items', [])
+    if not isinstance(items, list) or not items:
+        return jsonify({'error':'Bill requires items'}), 400
+    subtotal = 0
+    for item in items:
+        qty = int(item.get('quantity', item.get('units',0)))
+        med = db.execute('SELECT * FROM medicines WHERE id=?', (item.get('medicine_id'),)).fetchone()
+        if not med or qty <= 0 or med['stock'] < qty or med['expiry_date'] < date.today().isoformat():
+            return jsonify({'error':'Invalid, expired or insufficient inventory'}), 400
+        item['medicine_name'] = med['name']
+        item['buy_price'] = med['buy_price']
+        item['sell_price'] = 0 if item.get('is_free_sample') else med['sell_price']
+        item['line_total'] = qty * item['sell_price']
+        subtotal += item['line_total']
+        db.execute('UPDATE medicines SET stock=stock-? WHERE id=?', (qty, med['id']))
     count = db.execute("SELECT COUNT(*) FROM bills").fetchone()[0]
     bill_no = f"BILL-{count+1:04d}"
-    subtotal = float(d.get('subtotal',0))
     discount = float(d.get('discount',0))
+    if not math.isfinite(discount) or not 0 <= discount <= subtotal:
+        return jsonify({'error':'Invalid discount'}), 400
     total = subtotal - discount
     cur = db.execute("""INSERT INTO bills
         (bill_no,patient_name,patient_age,doctor_name,consultation_id,
@@ -669,9 +723,6 @@ def create_bill():
             (bid,item.get('medicine_id'),item.get('medicine_name',''),
              qty,float(item.get('sell_price',0)),
              float(item.get('buy_price',0)),float(item.get('line_total',0)),is_free))
-        if not is_free:
-            db.execute("UPDATE medicines SET stock=MAX(0,stock-?) WHERE id=?",
-                (qty, item.get('medicine_id')))
     db.commit()
     bill = dict(db.execute("SELECT * FROM bills WHERE id=?", (bid,)).fetchone())
     bill['items'] = rows(db.execute("SELECT * FROM bill_items WHERE bill_id=?", (bid,)))
@@ -683,14 +734,15 @@ def create_bill():
 def cancel_bill(bid):
     d = request.json or {}
     db = get_db()
+    db.execute('BEGIN IMMEDIATE')
     bill = db.execute("SELECT * FROM bills WHERE id=?", (bid,)).fetchone()
+    if bill and bill['status'] != 'active': return jsonify({'error':'Already cancelled'}), 409
     if not bill: return jsonify({'error':'Not found'}), 404
     # Restore stock
     items = rows(db.execute("SELECT * FROM bill_items WHERE bill_id=?", (bid,)))
     for item in items:
-        if not item['is_free_sample']:
-            db.execute("UPDATE medicines SET stock=stock+? WHERE id=?",
-                (item['quantity'], item['medicine_id']))
+        db.execute("UPDATE medicines SET stock=stock+? WHERE id=?",
+            (item['quantity'], item['medicine_id']))
     db.execute("UPDATE bills SET status='cancelled',cancelled_by=?,cancelled_reason=? WHERE id=?",
         (session['full_name'],d.get('reason','Cancelled'),bid))
     db.commit()
