@@ -74,3 +74,8 @@ medistore_web/
 | GET | /api/sales | List all sales |
 | POST | /api/sales | Create sale + deduct stock |
 | GET | /api/stats | Aggregated dashboard stats |
+
+
+## Secure setup (updated)
+
+Install dependencies with `pip install -r requirements.txt`. Before first launch, set `MEDISTORE_ADMIN_PASSWORD` to a unique password of at least 12 characters and `MEDISTORE_SECRET_KEY` to a persistent random secret in your environment. Run `python app.py` and sign in as `admin`. Create staff accounts from the administration interface. For HTTPS deployments set `MEDISTORE_SECURE_COOKIE=1`. For Gunicorn use `gunicorn app:app` with the same environment variables. `MEDISTORE_DB` optionally specifies a persistent SQLite file path. Never commit database files or secrets. Back up existing databases privately before upgrading; existing users should rotate all previously shared passwords. Legacy password hashes are upgraded on successful login. Removing a tracked database does not remove it from Git history; review historical exposure separately.
