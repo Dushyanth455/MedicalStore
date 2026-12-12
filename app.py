@@ -1,11 +1,50 @@
-import sqlite3, json, os, hashlib, secrets
+import sqlite3, json, os, hashlib, secrets, math
+from urllib.parse import urlsplit
 from datetime import datetime, date
 from functools import wraps
 from flask import Flask, request, jsonify, render_template, session, redirect, g, send_from_directory
 
-app = Flask(__name__)
-app.secret_key = 'medistore-bellary-2024-secret'
-DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'medistore.db')
+from werkzeug.security import generate_password_hash, check_password_hash
+from hmac import compare_digest
+
+app = Flask(__name__, template_folder='.')
+app.secret_key = os.environ.get('MEDISTORE_SECRET_KEY') or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.environ.get('MEDISTORE_SECURE_COOKIE') == '1')
+DB = os.environ.get('MEDISTORE_DB', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'medistore.db'))
+
+app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024
+
+@app.before_request
+def validate_request():
+    if request.path.startswith('/api/') and request.method in ('POST','PUT','PATCH','DELETE'):
+        origin = request.headers.get('Origin')
+        if origin and origin.rstrip('/') != request.host_url.rstrip('/'):
+            return jsonify({'error':'Cross-origin request rejected'}), 403
+        if request.headers.get('Sec-Fetch-Site') == 'cross-site':
+            return jsonify({'error':'Cross-site request rejected'}), 403
+        if request.method != 'DELETE' and request.path != '/api/logout':
+            if not request.is_json or not isinstance(request.get_json(silent=True), dict):
+                return jsonify({'error':'JSON object required'}), 400
+
+@app.after_request
+def security_headers(response):
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    response.headers['Content-Security-Policy'] = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+    if request.path.startswith('/api/') or request.path in ('/', '/login'):
+        response.headers['Cache-Control'] = 'no-store'
+    return response
+
+@app.errorhandler(ValueError)
+@app.errorhandler(TypeError)
+@app.errorhandler(KeyError)
+def invalid_input(error):
+    return jsonify({'error':'Invalid input'}), 400
+
+@app.errorhandler(sqlite3.IntegrityError)
+def integrity_error(error):
+    return jsonify({'error':'Database constraint violation'}), 409
 
 ROLES = ['pharmacist_admin', 'doctor', 'pharmacist_staff', 'lab_tech']
 
@@ -25,6 +64,12 @@ def close_db(e=None):
 
 def rows(cur): return [dict(r) for r in cur]
 def sha256(s): return hashlib.sha256(s.encode()).hexdigest()
+
+def verify_password(stored, password):
+    if not isinstance(password, str): return False
+    if len(stored) == 64 and all(ch in '0123456789abcdef' for ch in stored):
+        return compare_digest(stored, sha256(password))
+    return check_password_hash(stored, password)
 
 def init_db():
     db = sqlite3.connect(DB)
@@ -218,18 +263,13 @@ def init_db():
         pass
     db.commit()
 
-    # Default users
-    users = [
-        ('admin',         'admin@123',    'Pharmacist Admin',  'pharmacist_admin', 0),
-        ('doctor1',       'doctor@123',   'Dr. Ramesh Kumar',  'doctor',           300),
-        ('pharmacist1',   'pharma@123',   'Srinivas (Staff)',  'pharmacist_staff', 0),
-        ('labtech1',      'lab@123',      'Lab Tech Suresh',   'lab_tech',         0),
-    ]
-    for u in users:
-        try:
-            db.execute("INSERT OR IGNORE INTO users (username,password,full_name,role,consultation_fee) VALUES (?,?,?,?,?)",
-                (u[0], sha256(u[1]), u[2], u[3], u[4]))
-        except: pass
+    # Bootstrap only when explicitly configured; never seed shared passwords.
+    admin_password = os.environ.get('MEDISTORE_ADMIN_PASSWORD')
+    if admin_password and db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        if len(admin_password) < 12:
+            raise RuntimeError('MEDISTORE_ADMIN_PASSWORD must have at least 12 characters')
+        db.execute("INSERT INTO users (username,password,full_name,role) VALUES (?,?,?,?)",
+                   ('admin', generate_password_hash(admin_password), 'Pharmacist Admin', 'pharmacist_admin'))
 
     # Default settings
     settings = [
@@ -282,10 +322,13 @@ def init_db():
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if not session.get('user_id'):
+        user = get_db().execute('SELECT role FROM users WHERE id=?', (session.get('user_id'),)).fetchone() if session.get('user_id') else None
+        if user is None:
+            session.clear()
             if request.path.startswith('/api/'):
                 return jsonify({'error':'Unauthorized'}), 401
             return redirect('/login')
+        session['role'] = user['role']
         return f(*args, **kwargs)
     return decorated
 
@@ -311,7 +354,7 @@ def serve_sw():
     if os.path.exists('sw.js'):
         return send_from_directory('.', 'sw.js')
     else:
-        return send_from_directory('static', 'sw.js')
+        return '', 404
 
 @app.route('/')
 @login_required
@@ -325,11 +368,14 @@ def api_login():
     username = d.get('username','').strip().lower()
     password = d.get('password','')
     db = get_db()
-    user = db.execute("SELECT * FROM users WHERE username=? AND password=?",
-        (username, sha256(password))).fetchone()
-    if not user:
+    user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    if not user or not verify_password(user['password'], password):
         return jsonify({'error':'Invalid username or password'}), 401
+    if len(user['password']) == 64:
+        db.execute('UPDATE users SET password=? WHERE id=?', (generate_password_hash(password), user['id']))
+        db.commit()
     u = dict(user)
+    session.clear()
     session.permanent = True
     session['user_id']   = u['id']
     session['username']  = u['username']
@@ -347,7 +393,12 @@ def api_logout():
 def api_me():
     db = get_db()
     u = db.execute("SELECT * FROM users WHERE id=?", (session['user_id'],)).fetchone()
-    return jsonify(dict(u))
+    if u is None:
+        session.clear()
+        return jsonify({'error':'Unauthorized'}), 401
+    result = dict(u)
+    result.pop('password', None)
+    return jsonify(result)
 
 @app.route('/api/doctors')
 @login_required
@@ -361,11 +412,10 @@ def get_doctors():
 def change_password():
     d = request.json or {}
     db = get_db()
-    user = db.execute("SELECT * FROM users WHERE id=? AND password=?",
-        (session['user_id'], sha256(d.get('current','')))).fetchone()
-    if not user: return jsonify({'error':'Current password incorrect'}), 401
-    if len(d.get('new_password','')) < 6: return jsonify({'error':'Min 6 characters'}), 400
-    db.execute("UPDATE users SET password=? WHERE id=?", (sha256(d['new_password']), session['user_id']))
+    user = db.execute("SELECT * FROM users WHERE id=?", (session['user_id'],)).fetchone()
+    if not user or not verify_password(user['password'], d.get('current','')): return jsonify({'error':'Current password incorrect'}), 401
+    if not isinstance(d.get('new_password'), str) or len(d['new_password']) < 12: return jsonify({'error':'Min 12 characters'}), 400
+    db.execute("UPDATE users SET password=? WHERE id=?", (generate_password_hash(d['new_password']), session['user_id']))
     db.commit()
     return jsonify({'ok':True})
 
@@ -381,10 +431,14 @@ def get_users():
 @role_required('pharmacist_admin')
 def add_user():
     d = request.json or {}
+    if not isinstance(d.get('password'), str) or len(d['password']) < 12:
+        return jsonify({'error':'Min 12 characters'}), 400
+    if d.get('role','pharmacist_staff') not in ROLES:
+        return jsonify({'error':'Invalid role'}), 400
     db = get_db()
     try:
         db.execute("INSERT INTO users (username,password,full_name,role,consultation_fee) VALUES (?,?,?,?,?)",
-            (d['username'].lower(), sha256(d.get('password','pass@123')),
+            (d['username'].lower(), generate_password_hash(d['password']),
              d.get('full_name',''), d.get('role','pharmacist_staff'),
              float(d.get('consultation_fee',0))))
         db.commit()
@@ -423,7 +477,11 @@ def update_setting():
 @app.route('/api/medicines')
 @login_required
 def get_medicines():
-    return jsonify(rows(get_db().execute("SELECT * FROM medicines ORDER BY name")))
+    role = session['role']
+    if role == 'lab_tech':
+        return jsonify({'error':'Forbidden'}), 403
+    columns = '*' if role == 'pharmacist_admin' else 'id,name,manufacturer,category,sell_price,stock,expiry_date,batch_no'
+    return jsonify(rows(get_db().execute(f"SELECT {columns} FROM medicines ORDER BY name")))
 
 @app.route('/api/medicines', methods=['POST'])
 @login_required
@@ -431,7 +489,29 @@ def get_medicines():
 def add_medicine():
     d = request.json or {}
     db = get_db()
+    if any(not math.isfinite(float(d.get(k,0))) or float(d.get(k,0)) < 0 for k in ('buy_price','sell_price','qty_bought','free_samples','threshold')):
+        return jsonify({'error':'Invalid inventory values'}), 400
     stock = int(d.get('qty_bought',0)) + int(d.get('free_samples',0))
+    name = d['name'].strip()
+    manufacturer = d.get('manufacturer','').strip()
+    batch = d.get('batch_no','').strip()
+    if not name or not batch:
+        return jsonify({'error':'Medicine name and batch number required'}), 400
+    d.update(name=name, manufacturer=manufacturer, batch_no=batch)
+    db.execute("BEGIN IMMEDIATE")
+    matches = db.execute("""SELECT * FROM medicines WHERE lower(trim(name))=lower(?)
+        AND lower(trim(manufacturer))=lower(?) AND lower(trim(batch_no))=lower(?)""",
+        (name, manufacturer, batch)).fetchall()
+    if len(matches) > 1:
+        return jsonify({'error':'Existing duplicate batch records require administrator review'}), 409
+    if matches:
+        existing = matches[0]
+        if existing['expiry_date'] != d['expiry_date'] or existing['buy_price'] != float(d.get('buy_price',0)) or existing['sell_price'] != float(d.get('sell_price',0)):
+            return jsonify({'error':'Batch expiry or prices differ; review existing batch before restocking'}), 409
+        db.execute("""UPDATE medicines SET qty_bought=qty_bought+?,free_samples=free_samples+?,stock=stock+? WHERE id=?""",
+            (int(d.get('qty_bought',0)),int(d.get('free_samples',0)),stock,existing['id']))
+        db.commit()
+        return jsonify(dict(db.execute("SELECT * FROM medicines WHERE id=?",(existing['id'],)).fetchone())), 200
     cur = db.execute("""INSERT INTO medicines (name,manufacturer,category,buy_price,sell_price,
         qty_bought,free_samples,stock,buy_date,expiry_date,batch_no,threshold) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (d['name'],d.get('manufacturer',''),d.get('category','Tablet'),
@@ -461,7 +541,7 @@ def add_patient():
     d = request.json or {}
     db = get_db()
     cur = db.execute("INSERT INTO patients (name,age,gender,phone,address) VALUES (?,?,?,?,?)",
-        (d['name'],d.get('age'),d.get('gender',''),d.get('phone',''),d.get('address','')))
+        (d['name'],d.get('age'),d.get('gender','Female'),d.get('phone',''),d.get('address','')))
     db.commit()
     return jsonify(dict(db.execute("SELECT * FROM patients WHERE id=?",(cur.lastrowid,)).fetchone())), 201
 
@@ -549,6 +629,8 @@ def get_consultations():
 @app.route('/api/consultations/today-stats')
 @login_required
 def today_consultation_stats():
+    if session['role'] not in ('doctor','pharmacist_admin'):
+        return jsonify({'error':'Forbidden'}), 403
     db = get_db()
     today = date.today().isoformat()
     role = session.get('role')
@@ -615,10 +697,16 @@ def cancel_consultation(cid):
 @app.route('/api/bills')
 @login_required
 def get_bills():
+    if session['role'] not in ('pharmacist_admin','pharmacist_staff'):
+        return jsonify({'error':'Forbidden'}), 403
     db = get_db()
     result = rows(db.execute("SELECT * FROM bills ORDER BY created_at DESC LIMIT 200"))
     for b in result:
         b['items'] = rows(db.execute("SELECT * FROM bill_items WHERE bill_id=?", (b['id'],)))
+    if session['role'] != 'pharmacist_admin':
+        for bill in result:
+            for item in bill['items']:
+                item.pop('buy_price', None)
     return jsonify(result)
 
 @app.route('/api/bills', methods=['POST'])
@@ -627,10 +715,27 @@ def get_bills():
 def create_bill():
     d = request.json or {}
     db = get_db()
+    db.execute('BEGIN IMMEDIATE')
+    items = d.get('items', [])
+    if not isinstance(items, list) or not items:
+        return jsonify({'error':'Bill requires items'}), 400
+    subtotal = 0
+    for item in items:
+        qty = int(item.get('quantity', item.get('units',0)))
+        med = db.execute('SELECT * FROM medicines WHERE id=?', (item.get('medicine_id'),)).fetchone()
+        if not med or qty <= 0 or med['stock'] < qty or med['expiry_date'] < date.today().isoformat():
+            return jsonify({'error':'Invalid, expired or insufficient inventory'}), 400
+        item['medicine_name'] = med['name']
+        item['buy_price'] = med['buy_price']
+        item['sell_price'] = 0 if item.get('is_free_sample') else med['sell_price']
+        item['line_total'] = qty * item['sell_price']
+        subtotal += item['line_total']
+        db.execute('UPDATE medicines SET stock=stock-? WHERE id=?', (qty, med['id']))
     count = db.execute("SELECT COUNT(*) FROM bills").fetchone()[0]
     bill_no = f"BILL-{count+1:04d}"
-    subtotal = float(d.get('subtotal',0))
     discount = float(d.get('discount',0))
+    if not math.isfinite(discount) or not 0 <= discount <= subtotal:
+        return jsonify({'error':'Invalid discount'}), 400
     total = subtotal - discount
     cur = db.execute("""INSERT INTO bills
         (bill_no,patient_name,patient_age,doctor_name,consultation_id,
@@ -650,9 +755,6 @@ def create_bill():
             (bid,item.get('medicine_id'),item.get('medicine_name',''),
              qty,float(item.get('sell_price',0)),
              float(item.get('buy_price',0)),float(item.get('line_total',0)),is_free))
-        if not is_free:
-            db.execute("UPDATE medicines SET stock=MAX(0,stock-?) WHERE id=?",
-                (qty, item.get('medicine_id')))
     db.commit()
     bill = dict(db.execute("SELECT * FROM bills WHERE id=?", (bid,)).fetchone())
     bill['items'] = rows(db.execute("SELECT * FROM bill_items WHERE bill_id=?", (bid,)))
@@ -664,14 +766,15 @@ def create_bill():
 def cancel_bill(bid):
     d = request.json or {}
     db = get_db()
+    db.execute('BEGIN IMMEDIATE')
     bill = db.execute("SELECT * FROM bills WHERE id=?", (bid,)).fetchone()
+    if bill and bill['status'] != 'active': return jsonify({'error':'Already cancelled'}), 409
     if not bill: return jsonify({'error':'Not found'}), 404
     # Restore stock
     items = rows(db.execute("SELECT * FROM bill_items WHERE bill_id=?", (bid,)))
     for item in items:
-        if not item['is_free_sample']:
-            db.execute("UPDATE medicines SET stock=stock+? WHERE id=?",
-                (item['quantity'], item['medicine_id']))
+        db.execute("UPDATE medicines SET stock=stock+? WHERE id=?",
+            (item['quantity'], item['medicine_id']))
     db.execute("UPDATE bills SET status='cancelled',cancelled_by=?,cancelled_reason=? WHERE id=?",
         (session['full_name'],d.get('reason','Cancelled'),bid))
     db.commit()
@@ -820,15 +923,34 @@ def get_stats():
         })
     return jsonify(s)
 
+
+@app.route('/api/agencies', methods=['GET','POST'])
+@login_required
+@role_required('pharmacist_admin')
+def agencies():
+    db = get_db()
+    db.execute("""CREATE TABLE IF NOT EXISTS agencies (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        contact TEXT NOT NULL DEFAULT '', created_by INTEGER NOT NULL REFERENCES users(id),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+    if request.method == 'POST':
+        d = request.get_json()
+        name = str(d.get('name','')).strip()
+        contact = str(d.get('contact','')).strip()
+        if not name or len(name)>150 or len(contact)>200:
+            return jsonify({'error':'Invalid agency name or contact'}),400
+        db.execute("INSERT INTO agencies(name,contact,created_by) VALUES(?,?,?)",
+                   (name,contact,session['user_id']))
+        db.commit()
+    return jsonify(rows(db.execute("SELECT id,name,contact,created_at FROM agencies ORDER BY name")))
+
+
+init_db()
+
 if __name__ == '__main__':
-    init_db()
     print("\n" + "═"*58)
     print("   MediStore Pro — Multi-Role System")
     print("═"*58)
     print("   http://localhost:5000")
-    print("   Pharmacist Admin : admin      / admin@123")
-    print("   Doctor           : doctor1    / doctor@123")
-    print("   Pharmacist Staff : pharmacist1/ pharma@123")
-    print("   Lab Technician   : labtech1   / lab@123")
     print("═"*58+"\n")
     app.run(host='0.0.0.0', debug=False, port=5000)
