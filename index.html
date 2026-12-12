@@ -1377,7 +1377,13 @@ html,body{background:linear-gradient(135deg,#c9e2ff,#f0f7ff 55%,#b9dcff);font-si
 button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #60a5fa;outline-offset:2px}
 @media(min-width:1000px){.app{display:grid;grid-template-columns:210px minmax(0,1fr);grid-template-rows:64px minmax(0,1fr)}.topbar{grid-column:1/-1;grid-row:1}.bottom-nav{grid-column:1;grid-row:2;flex-direction:column;justify-content:flex-start;align-items:stretch;overflow-y:auto;padding:16px 10px;gap:6px}.bn{flex-direction:row;justify-content:flex-start;padding:12px;gap:12px}.bn-lbl{font-size:13px}.pages{grid-column:2;grid-row:2}.page{padding:24px}}
 </style>
-</head>
+<style id="glass-depth">
+html,body{background:#dbeafe;background-image:radial-gradient(ellipse at 12% 5%,#60a5fa99,transparent 42%),radial-gradient(ellipse at 92% 18%,#38bdf888,transparent 42%),radial-gradient(ellipse at 70% 95%,#2563eb55,transparent 45%),linear-gradient(135deg,#c7ddff,#f0f7ff 48%,#b9d9ff);background-attachment:fixed}
+:root{--bg2:rgba(255,255,255,.56);--bg3:rgba(240,247,255,.68);--br:rgba(255,255,255,.75);--sh:0 12px 32px rgba(29,78,216,.12)}
+.card,.met,.modal,.dd-menu{background:rgba(255,255,255,.58);backdrop-filter:blur(24px) saturate(145%);-webkit-backdrop-filter:blur(24px) saturate(145%);border:1px solid rgba(255,255,255,.88);box-shadow:0 12px 30px #173e821c,inset 0 1px 0 #ffffff;border-radius:20px}
+.met{background:linear-gradient(135deg,#ffffffc9,#dbeafe80);min-height:100px}.met-v{font-weight:800}.topbar{background:linear-gradient(110deg,#0b1739ee,#1d4ed8dd);backdrop-filter:blur(22px);box-shadow:0 8px 24px #0b17392a}.tb-un{color:white}.bottom-nav{background:linear-gradient(165deg,#0b1739f5,#163b8de8 65%,#1d4ed8dd);backdrop-filter:blur(24px)}.bottom-nav .bn.active{background:linear-gradient(110deg,#2563eb,#38bdf866);box-shadow:inset 0 1px 0 #ffffff44,0 6px 18px #0002;border-radius:12px}.bp{background:linear-gradient(135deg,#1d4ed8,#2563eb);box-shadow:0 5px 14px #2563eb30}.ph1{color:#0b1739}.pages{background:transparent}
+@media(min-width:1000px){.app{grid-template-columns:240px minmax(0,1fr);grid-template-rows:72px minmax(0,1fr)}.bottom-nav{padding:20px 14px}.page{padding:28px 32px}.card{padding:20px}.g2,.g3{gap:16px}.bn{min-height:48px}.topbar{padding:0 24px}}
+</style></head>
 
 <body>
 
