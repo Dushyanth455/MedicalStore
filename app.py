@@ -477,7 +477,11 @@ def update_setting():
 @app.route('/api/medicines')
 @login_required
 def get_medicines():
-    return jsonify(rows(get_db().execute("SELECT * FROM medicines ORDER BY name")))
+    role = session['role']
+    if role == 'lab_tech':
+        return jsonify({'error':'Forbidden'}), 403
+    columns = '*' if role == 'pharmacist_admin' else 'id,name,manufacturer,category,sell_price,stock,expiry_date,batch_no'
+    return jsonify(rows(get_db().execute(f"SELECT {columns} FROM medicines ORDER BY name")))
 
 @app.route('/api/medicines', methods=['POST'])
 @login_required
@@ -517,7 +521,7 @@ def add_patient():
     d = request.json or {}
     db = get_db()
     cur = db.execute("INSERT INTO patients (name,age,gender,phone,address) VALUES (?,?,?,?,?)",
-        (d['name'],d.get('age'),d.get('gender',''),d.get('phone',''),d.get('address','')))
+        (d['name'],d.get('age'),d.get('gender','Female'),d.get('phone',''),d.get('address','')))
     db.commit()
     return jsonify(dict(db.execute("SELECT * FROM patients WHERE id=?",(cur.lastrowid,)).fetchone())), 201
 
@@ -605,6 +609,8 @@ def get_consultations():
 @app.route('/api/consultations/today-stats')
 @login_required
 def today_consultation_stats():
+    if session['role'] not in ('doctor','pharmacist_admin'):
+        return jsonify({'error':'Forbidden'}), 403
     db = get_db()
     today = date.today().isoformat()
     role = session.get('role')
@@ -671,10 +677,16 @@ def cancel_consultation(cid):
 @app.route('/api/bills')
 @login_required
 def get_bills():
+    if session['role'] not in ('pharmacist_admin','pharmacist_staff'):
+        return jsonify({'error':'Forbidden'}), 403
     db = get_db()
     result = rows(db.execute("SELECT * FROM bills ORDER BY created_at DESC LIMIT 200"))
     for b in result:
         b['items'] = rows(db.execute("SELECT * FROM bill_items WHERE bill_id=?", (b['id'],)))
+    if session['role'] != 'pharmacist_admin':
+        for bill in result:
+            for item in bill['items']:
+                item.pop('buy_price', None)
     return jsonify(result)
 
 @app.route('/api/bills', methods=['POST'])
