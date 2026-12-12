@@ -287,10 +287,13 @@ def init_db():
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if not session.get('user_id'):
+        user = get_db().execute('SELECT role FROM users WHERE id=?', (session.get('user_id'),)).fetchone() if session.get('user_id') else None
+        if user is None:
+            session.clear()
             if request.path.startswith('/api/'):
                 return jsonify({'error':'Unauthorized'}), 401
             return redirect('/login')
+        session['role'] = user['role']
         return f(*args, **kwargs)
     return decorated
 
