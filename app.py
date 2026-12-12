@@ -3,9 +3,13 @@ from datetime import datetime, date
 from functools import wraps
 from flask import Flask, request, jsonify, render_template, session, redirect, g, send_from_directory
 
-app = Flask(__name__)
-app.secret_key = 'medistore-bellary-2024-secret'
-DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'medistore.db')
+from werkzeug.security import generate_password_hash, check_password_hash
+from hmac import compare_digest
+
+app = Flask(__name__, template_folder='.')
+app.secret_key = os.environ.get('MEDISTORE_SECRET_KEY') or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.environ.get('MEDISTORE_SECURE_COOKIE') == '1')
+DB = os.environ.get('MEDISTORE_DB', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'medistore.db'))
 
 ROLES = ['pharmacist_admin', 'doctor', 'pharmacist_staff', 'lab_tech']
 
@@ -25,6 +29,12 @@ def close_db(e=None):
 
 def rows(cur): return [dict(r) for r in cur]
 def sha256(s): return hashlib.sha256(s.encode()).hexdigest()
+
+def verify_password(stored, password):
+    if not isinstance(password, str): return False
+    if len(stored) == 64 and all(ch in '0123456789abcdef' for ch in stored):
+        return compare_digest(stored, sha256(password))
+    return check_password_hash(stored, password)
 
 def init_db():
     db = sqlite3.connect(DB)
@@ -218,18 +228,13 @@ def init_db():
         pass
     db.commit()
 
-    # Default users
-    users = [
-        ('admin',         'admin@123',    'Pharmacist Admin',  'pharmacist_admin', 0),
-        ('doctor1',       'doctor@123',   'Dr. Ramesh Kumar',  'doctor',           300),
-        ('pharmacist1',   'pharma@123',   'Srinivas (Staff)',  'pharmacist_staff', 0),
-        ('labtech1',      'lab@123',      'Lab Tech Suresh',   'lab_tech',         0),
-    ]
-    for u in users:
-        try:
-            db.execute("INSERT OR IGNORE INTO users (username,password,full_name,role,consultation_fee) VALUES (?,?,?,?,?)",
-                (u[0], sha256(u[1]), u[2], u[3], u[4]))
-        except: pass
+    # Bootstrap only when explicitly configured; never seed shared passwords.
+    admin_password = os.environ.get('MEDISTORE_ADMIN_PASSWORD')
+    if admin_password and db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        if len(admin_password) < 12:
+            raise RuntimeError('MEDISTORE_ADMIN_PASSWORD must have at least 12 characters')
+        db.execute("INSERT INTO users (username,password,full_name,role) VALUES (?,?,?,?)",
+                   ('admin', generate_password_hash(admin_password), 'Pharmacist Admin', 'pharmacist_admin'))
 
     # Default settings
     settings = [
@@ -311,7 +316,7 @@ def serve_sw():
     if os.path.exists('sw.js'):
         return send_from_directory('.', 'sw.js')
     else:
-        return send_from_directory('static', 'sw.js')
+        return '', 404
 
 @app.route('/')
 @login_required
@@ -325,11 +330,14 @@ def api_login():
     username = d.get('username','').strip().lower()
     password = d.get('password','')
     db = get_db()
-    user = db.execute("SELECT * FROM users WHERE username=? AND password=?",
-        (username, sha256(password))).fetchone()
-    if not user:
+    user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    if not user or not verify_password(user['password'], password):
         return jsonify({'error':'Invalid username or password'}), 401
+    if len(user['password']) == 64:
+        db.execute('UPDATE users SET password=? WHERE id=?', (generate_password_hash(password), user['id']))
+        db.commit()
     u = dict(user)
+    session.clear()
     session.permanent = True
     session['user_id']   = u['id']
     session['username']  = u['username']
@@ -347,7 +355,12 @@ def api_logout():
 def api_me():
     db = get_db()
     u = db.execute("SELECT * FROM users WHERE id=?", (session['user_id'],)).fetchone()
-    return jsonify(dict(u))
+    if u is None:
+        session.clear()
+        return jsonify({'error':'Unauthorized'}), 401
+    result = dict(u)
+    result.pop('password', None)
+    return jsonify(result)
 
 @app.route('/api/doctors')
 @login_required
@@ -361,11 +374,10 @@ def get_doctors():
 def change_password():
     d = request.json or {}
     db = get_db()
-    user = db.execute("SELECT * FROM users WHERE id=? AND password=?",
-        (session['user_id'], sha256(d.get('current','')))).fetchone()
-    if not user: return jsonify({'error':'Current password incorrect'}), 401
-    if len(d.get('new_password','')) < 6: return jsonify({'error':'Min 6 characters'}), 400
-    db.execute("UPDATE users SET password=? WHERE id=?", (sha256(d['new_password']), session['user_id']))
+    user = db.execute("SELECT * FROM users WHERE id=?", (session['user_id'],)).fetchone()
+    if not user or not verify_password(user['password'], d.get('current','')): return jsonify({'error':'Current password incorrect'}), 401
+    if not isinstance(d.get('new_password'), str) or len(d['new_password']) < 12: return jsonify({'error':'Min 12 characters'}), 400
+    db.execute("UPDATE users SET password=? WHERE id=?", (generate_password_hash(d['new_password']), session['user_id']))
     db.commit()
     return jsonify({'ok':True})
 
@@ -381,10 +393,14 @@ def get_users():
 @role_required('pharmacist_admin')
 def add_user():
     d = request.json or {}
+    if not isinstance(d.get('password'), str) or len(d['password']) < 12:
+        return jsonify({'error':'Min 12 characters'}), 400
+    if d.get('role','pharmacist_staff') not in ROLES:
+        return jsonify({'error':'Invalid role'}), 400
     db = get_db()
     try:
         db.execute("INSERT INTO users (username,password,full_name,role,consultation_fee) VALUES (?,?,?,?,?)",
-            (d['username'].lower(), sha256(d.get('password','pass@123')),
+            (d['username'].lower(), generate_password_hash(d['password']),
              d.get('full_name',''), d.get('role','pharmacist_staff'),
              float(d.get('consultation_fee',0))))
         db.commit()
@@ -820,15 +836,12 @@ def get_stats():
         })
     return jsonify(s)
 
+init_db()
+
 if __name__ == '__main__':
-    init_db()
     print("\n" + "═"*58)
     print("   MediStore Pro — Multi-Role System")
     print("═"*58)
     print("   http://localhost:5000")
-    print("   Pharmacist Admin : admin      / admin@123")
-    print("   Doctor           : doctor1    / doctor@123")
-    print("   Pharmacist Staff : pharmacist1/ pharma@123")
-    print("   Lab Technician   : labtech1   / lab@123")
     print("═"*58+"\n")
     app.run(host='0.0.0.0', debug=False, port=5000)
