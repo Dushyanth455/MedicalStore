@@ -492,6 +492,26 @@ def add_medicine():
     if any(not math.isfinite(float(d.get(k,0))) or float(d.get(k,0)) < 0 for k in ('buy_price','sell_price','qty_bought','free_samples','threshold')):
         return jsonify({'error':'Invalid inventory values'}), 400
     stock = int(d.get('qty_bought',0)) + int(d.get('free_samples',0))
+    name = d['name'].strip()
+    manufacturer = d.get('manufacturer','').strip()
+    batch = d.get('batch_no','').strip()
+    if not name or not batch:
+        return jsonify({'error':'Medicine name and batch number required'}), 400
+    d.update(name=name, manufacturer=manufacturer, batch_no=batch)
+    db.execute("BEGIN IMMEDIATE")
+    matches = db.execute("""SELECT * FROM medicines WHERE lower(trim(name))=lower(?)
+        AND lower(trim(manufacturer))=lower(?) AND lower(trim(batch_no))=lower(?)""",
+        (name, manufacturer, batch)).fetchall()
+    if len(matches) > 1:
+        return jsonify({'error':'Existing duplicate batch records require administrator review'}), 409
+    if matches:
+        existing = matches[0]
+        if existing['expiry_date'] != d['expiry_date'] or existing['buy_price'] != float(d.get('buy_price',0)) or existing['sell_price'] != float(d.get('sell_price',0)):
+            return jsonify({'error':'Batch expiry or prices differ; review existing batch before restocking'}), 409
+        db.execute("""UPDATE medicines SET qty_bought=qty_bought+?,free_samples=free_samples+?,stock=stock+? WHERE id=?""",
+            (int(d.get('qty_bought',0)),int(d.get('free_samples',0)),stock,existing['id']))
+        db.commit()
+        return jsonify(dict(db.execute("SELECT * FROM medicines WHERE id=?",(existing['id'],)).fetchone())), 200
     cur = db.execute("""INSERT INTO medicines (name,manufacturer,category,buy_price,sell_price,
         qty_bought,free_samples,stock,buy_date,expiry_date,batch_no,threshold) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (d['name'],d.get('manufacturer',''),d.get('category','Tablet'),
